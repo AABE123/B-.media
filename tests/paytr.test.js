@@ -17,7 +17,7 @@ delete process.env.VERCEL;
 
 const https = require("node:https");
 const originalHttpsRequest = https.request;
-const handleRequest = require("../server");
+const handleRequest = require("../api");
 const server = http.createServer(handleRequest);
 let sentFields;
 
@@ -63,6 +63,11 @@ async function run() {
   try {
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
+    const rewrittenApi = await request(`${base}/api/index?route=me`);
+    assert.equal(rewrittenApi.status, 401);
+    const invalidRoute = await request(`${base}/api/index?route=../../server.js`);
+    assert.equal(invalidRoute.status, 400);
+
     const unauthenticated = await request(`${base}/api/paytr/create`, {
       method:"POST",
       headers:{ "Content-Type":"application/json" },
