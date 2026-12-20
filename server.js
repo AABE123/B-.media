@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const https = require("node:https");
+const { AsyncLocalStorage } = require("node:async_hooks");
 
 const root = __dirname;
 try {
@@ -30,13 +31,18 @@ const types = {
   ".ogv": "video/ogg"
 };
 
-const pendingPayments = new Map();
-const sessions = new Map();
-fs.mkdirSync(uploadsDirectory, { recursive:true });
+const requestState = new AsyncLocalStorage();
+let neonPool;
+const localSessionSecret = crypto.randomBytes(32).toString("hex");
+if (!process.env.VERCEL) fs.mkdirSync(uploadsDirectory, { recursive:true });
+
+function emptyDatabase() {
+  return { users:[], videos:[], follows:[], comments:[], saved:[], payments:[] };
+}
 
 function readDatabase() {
   if (!fs.existsSync(databaseFile)) {
-    return { users:[], videos:[], follows:[], comments:[], saved:[] };
+    return emptyDatabase();
   }
   const parsed = JSON.parse(fs.readFileSync(databaseFile, "utf8"));
   return {
@@ -44,16 +50,86 @@ function readDatabase() {
     videos:Array.isArray(parsed.videos) ? parsed.videos : [],
     follows:Array.isArray(parsed.follows) ? parsed.follows : [],
     comments:Array.isArray(parsed.comments) ? parsed.comments : [],
-    saved:Array.isArray(parsed.saved) ? parsed.saved : []
+    saved:Array.isArray(parsed.saved) ? parsed.saved : [],
+    payments:Array.isArray(parsed.payments) ? parsed.payments : []
   };
 }
 
-let database = readDatabase();
+const localDatabase = readDatabase();
+const database = new Proxy({}, {
+  get(_target, property) {
+    if (property === "toJSON") {
+      return () => requestState.getStore()?.database || localDatabase;
+    }
+    return (requestState.getStore()?.database || localDatabase)[property];
+  },
+  set(_target, property, value) {
+    (requestState.getStore()?.database || localDatabase)[property] = value;
+    return true;
+  }
+});
 
 function persistDatabase() {
+  const context = requestState.getStore();
+  if (context?.client) {
+    context.dirty = true;
+    return;
+  }
   const tempFile = `${databaseFile}.tmp`;
   fs.writeFileSync(tempFile, JSON.stringify(database), { mode:0o600 });
   fs.renameSync(tempFile, databaseFile);
+}
+
+function getNeonPool() {
+  if (!process.env.DATABASE_URL) {
+    throw new Error("DATABASE_URL ortam değişkeni tanımlı değil.");
+  }
+  if (!neonPool) {
+    const { neonConfig, Pool } = require("@neondatabase/serverless");
+    neonConfig.webSocketConstructor = require("ws");
+    neonPool = new Pool({ connectionString:process.env.DATABASE_URL, max:1 });
+  }
+  return neonPool;
+}
+
+async function withNeonDatabase(handler) {
+  const pool = getNeonPool();
+  const client = await pool.connect();
+  try {
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS bmedia_app_state (
+        id SMALLINT PRIMARY KEY CHECK (id = 1),
+        document JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await client.query("BEGIN");
+    await client.query(
+      "INSERT INTO bmedia_app_state (id, document) VALUES (1, $1::jsonb) ON CONFLICT (id) DO NOTHING",
+      [JSON.stringify(emptyDatabase())]
+    );
+    const result = await client.query("SELECT document FROM bmedia_app_state WHERE id = 1 FOR UPDATE");
+    const context = {
+      database:typeof result.rows[0].document === "string"
+        ? JSON.parse(result.rows[0].document)
+        : result.rows[0].document,
+      client,
+      dirty:false
+    };
+    await requestState.run(context, handler);
+    if (context.dirty) {
+      await client.query(
+        "UPDATE bmedia_app_state SET document = $1::jsonb, updated_at = NOW() WHERE id = 1",
+        [JSON.stringify(context.database)]
+      );
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 function publicUser(user, includeEmail = false) {
@@ -74,17 +150,38 @@ function cookieMap(request) {
   }).filter(([key]) => key));
 }
 
+function sessionSecret() {
+  if (process.env.VERCEL && !process.env.BMEDIA_SESSION_SECRET) {
+    throw new Error("BMEDIA_SESSION_SECRET ortam değişkeni tanımlı değil.");
+  }
+  return process.env.BMEDIA_SESSION_SECRET || localSessionSecret;
+}
+
+function sessionToken(userId, expiresAt) {
+  const payload = `${userId}.${expiresAt}`;
+  const signature = crypto.createHmac("sha256", sessionSecret()).update(payload).digest("base64url");
+  return `${payload}.${signature}`;
+}
+
 function authenticatedUser(request) {
   const token = cookieMap(request).bmedia_session;
-  const userId = token && sessions.get(token);
-  return userId ? database.users.find(user => user.id === userId) || null : null;
+  if (!token) return null;
+  const [userId, expiration, signature] = token.split(".");
+  const expiresAt = Number(expiration);
+  if (!userId || !Number.isSafeInteger(expiresAt) || expiresAt <= Math.floor(Date.now() / 1000) || !signature) return null;
+  const expected = sessionToken(userId, expiresAt);
+  const expectedSignature = expected.slice(expected.lastIndexOf(".") + 1);
+  const actualBytes = Buffer.from(signature);
+  const expectedBytes = Buffer.from(expectedSignature);
+  if (actualBytes.length !== expectedBytes.length || !crypto.timingSafeEqual(actualBytes, expectedBytes)) return null;
+  return database.users.find(user => user.id === userId) || null;
 }
 
 function setSession(response, request, userId) {
-  const token = crypto.randomBytes(32).toString("base64url");
-  sessions.set(token, userId);
+  const maxAge = 604800;
+  const token = sessionToken(userId, Math.floor(Date.now() / 1000) + maxAge);
   const secure = request.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
-  response.setHeader("Set-Cookie", `bmedia_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800${secure}`);
+  response.setHeader("Set-Cookie", `bmedia_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure}`);
 }
 
 function videoForViewer(video, viewer) {
@@ -105,6 +202,11 @@ function parseCookies(request) {
 }
 
 function readJson(request) {
+  if (request.body !== undefined) {
+    if (Buffer.isBuffer(request.body)) return Promise.resolve(JSON.parse(request.body.toString("utf8") || "{}"));
+    if (typeof request.body === "string") return Promise.resolve(JSON.parse(request.body || "{}"));
+    return Promise.resolve(request.body || {});
+  }
   return new Promise((resolve, reject) => {
     let body = "";
     request.on("data", chunk => {
@@ -118,6 +220,20 @@ function readJson(request) {
       try { resolve(JSON.parse(body || "{}")); }
       catch (_) { reject(new Error("Invalid JSON")); }
     });
+  });
+}
+
+function readText(request) {
+  if (Buffer.isBuffer(request.body)) return Promise.resolve(request.body.toString("utf8"));
+  if (typeof request.body === "string") return Promise.resolve(request.body);
+  if (request.body && typeof request.body === "object") {
+    return Promise.resolve(new URLSearchParams(request.body).toString());
+  }
+  return new Promise((resolve, reject) => {
+    let body = "";
+    request.on("data", chunk => body += chunk);
+    request.on("end", () => resolve(body));
+    request.on("error", reject);
   });
 }
 
@@ -146,9 +262,68 @@ function postForm(url, fields) {
   });
 }
 
-http.createServer(async (request, response) => {
+async function routeRequest(request, response) {
   const url = new URL(request.url, `http://${request.headers.host}`);
   const urlPath = decodeURIComponent(url.pathname);
+
+  if (process.env.VERCEL && request.method === "POST" && urlPath === "/api/videos/upload-token") {
+    try {
+      if (!process.env.BLOB_READ_WRITE_TOKEN) {
+        json(response, 503, { message:"BLOB_READ_WRITE_TOKEN Vercel ortam değişkeninde tanımlı değil." });
+        return;
+      }
+      const { handleUpload } = require("@vercel/blob/client");
+      const body = await readJson(request);
+      if (body.type === "blob.generate-client-token" && !authenticatedUser(request)) {
+        json(response, 401, { message:"Bu işlem için giriş yapın." });
+        return;
+      }
+      const result = await handleUpload({
+        request,
+        body,
+        onBeforeGenerateToken:async (_pathname, clientPayload) => {
+          const user = authenticatedUser(request);
+          if (!user) throw new Error("Bu işlem için giriş yapın.");
+          let metadata;
+          try { metadata = JSON.parse(clientPayload || "{}"); }
+          catch (_) { throw new Error("Video bilgileri geçersiz."); }
+          return {
+            allowedContentTypes:["video/mp4", "video/webm", "video/quicktime", "video/ogg"],
+            maximumSizeInBytes:100 * 1024 * 1024,
+            addRandomSuffix:true,
+            tokenPayload:JSON.stringify({
+              userId:user.id,
+              caption:String(metadata.caption || "").slice(0, 180),
+              audioName:String(metadata.audioName || "").slice(0, 120)
+            })
+          };
+        },
+        onUploadCompleted:async ({ blob, tokenPayload }) => {
+          const metadata = JSON.parse(tokenPayload || "{}");
+          const author = database.users.find(item => item.id === metadata.userId);
+          if (!author) throw new Error("Video yükleyen kullanıcı bulunamadı.");
+          database.videos.push({
+            id:crypto.randomUUID(),
+            userId:author.id,
+            caption:metadata.caption,
+            url:blob.url,
+            views:0,
+            goalDays:7,
+            goalViews:10000,
+            audioName:metadata.audioName,
+            likes:[],
+            createdAt:new Date().toISOString()
+          });
+          persistDatabase();
+        }
+      });
+      json(response, 200, result);
+    } catch (error) {
+      console.error("Vercel Blob upload request failed:", error);
+      json(response, 500, { message:"Video yükleme bağlantısı oluşturulamadı." });
+    }
+    return;
+  }
 
   if (request.method === "POST" && urlPath === "/api/auth/register") {
     try {
@@ -469,7 +644,8 @@ http.createServer(async (request, response) => {
       });
       const parsed = Object.fromEntries(new URLSearchParams(result.body));
       if (parsed.status === "success" && parsed.token) {
-        pendingPayments.set(merchantOid, { coins, paid:false });
+        database.payments.push({ merchantOid, coins, paid:false });
+        persistDatabase();
         json(response, 200, { token:parsed.token, merchantOid });
       } else {
         json(response, 502, { message:parsed.reason || "PayTR ödeme oturumu oluşturulamadı." });
@@ -482,32 +658,31 @@ http.createServer(async (request, response) => {
 
   if (request.method === "GET" && urlPath.startsWith("/api/paytr/status/")) {
     const oid = urlPath.split("/").pop();
-    const payment = pendingPayments.get(oid);
+    const payment = database.payments.find(item => item.merchantOid === oid);
     json(response, 200, { paid:!!payment?.paid, coins:payment?.coins || 0 });
     return;
   }
 
   if (request.method === "POST" && urlPath === "/api/paytr/callback") {
-    let body = "";
-    request.on("data", chunk => body += chunk);
-    request.on("end", () => {
-      const fields = Object.fromEntries(new URLSearchParams(body));
-      const merchantSalt = process.env.PAYTR_MERCHANT_SALT;
-      if (merchantSalt) {
-        const hash = crypto.createHmac("sha256", process.env.PAYTR_MERCHANT_KEY)
-          .update(`${fields.merchant_oid}${fields.merchant_sale_status || fields.status || ""}${fields.total_amount || ""}${merchantSalt}`)
-          .digest("base64");
-        if (hash === fields.hash && (fields.merchant_sale_status === "success" || fields.status === "success")) {
-          const payment = pendingPayments.get(fields.merchant_oid);
-          if (payment) payment.paid = true;
-          response.writeHead(200, { "Content-Type":"text/plain" });
-          response.end("OK");
-          return;
+    const fields = Object.fromEntries(new URLSearchParams(await readText(request)));
+    const merchantSalt = process.env.PAYTR_MERCHANT_SALT;
+    if (merchantSalt) {
+      const hash = crypto.createHmac("sha256", process.env.PAYTR_MERCHANT_KEY)
+        .update(`${fields.merchant_oid}${fields.merchant_sale_status || fields.status || ""}${fields.total_amount || ""}${merchantSalt}`)
+        .digest("base64");
+      if (hash === fields.hash && (fields.merchant_sale_status === "success" || fields.status === "success")) {
+        const payment = database.payments.find(item => item.merchantOid === fields.merchant_oid);
+        if (payment) {
+          payment.paid = true;
+          persistDatabase();
         }
+        response.writeHead(200, { "Content-Type":"text/plain" });
+        response.end("OK");
+        return;
       }
-      response.writeHead(400, { "Content-Type":"text/plain" });
-      response.end("FAIL");
-    });
+    }
+    response.writeHead(400, { "Content-Type":"text/plain" });
+    response.end("FAIL");
     return;
   }
   if (urlPath.startsWith("/uploads/")) {
@@ -545,6 +720,34 @@ http.createServer(async (request, response) => {
     });
     response.end(data);
   });
-}).listen(port, "0.0.0.0", () => {
-  console.log(`B Media is running at http://localhost:${port}`);
-});
+}
+
+async function handleRequest(request, response) {
+  if (!process.env.VERCEL) {
+    await routeRequest(request, response);
+    return;
+  }
+  try {
+    if (!process.env.BMEDIA_SESSION_SECRET || Buffer.byteLength(process.env.BMEDIA_SESSION_SECRET) < 32) {
+      throw new Error("BMEDIA_SESSION_SECRET en az 32 bayt olmalıdır.");
+    }
+    await withNeonDatabase(() => routeRequest(request, response));
+  } catch (error) {
+    console.error("Vercel request failed:", error);
+    if (!response.headersSent) {
+      json(response, 503, {
+        message:"Sunucu yapılandırması tamamlanamadı. Vercel Logs ve DATABASE_URL / BMEDIA_SESSION_SECRET ayarlarını kontrol edin."
+      });
+    } else {
+      response.destroy(error);
+    }
+  }
+}
+
+if (require.main === module) {
+  http.createServer(handleRequest).listen(port, "0.0.0.0", () => {
+    console.log(`B Media is running at http://localhost:${port}`);
+  });
+}
+
+module.exports = handleRequest;

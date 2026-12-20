@@ -16,6 +16,8 @@ const html = fs.readFileSync(`${root}/index.html`, "utf8");
 const js = fs.readFileSync(`${root}/app.js`, "utf8");
 const css = fs.readFileSync(`${root}/styles.css`, "utf8");
 
+assert.ok(fs.existsSync(`${root}/public/app.js`), "Vercel uygulama paketi derlenmiş olmalı");
+assert.match(fs.readFileSync(`${root}/public/app.js`, "utf8"), /api\/videos\/upload-token/);
 assert.match(html, /Giriş Yap/);
 assert.match(html, /Kayıt Ol/);
 assert.match(html, /Jeton Satın Al/);
@@ -46,6 +48,7 @@ const server = spawn(process.execPath, ["server.js"], {
   env: { ...process.env, PORT: String(port), BMEDIA_DATA_DIR:testData },
   stdio: ["ignore", "pipe", "pipe"]
 });
+let vercelServer;
 
 const timer = setTimeout(() => {
   server.kill();
@@ -148,11 +151,30 @@ async function run() {
     assert.equal(producerFeed.data.videos[0].views, 42);
     const media = await request(`${base}${upload.data.video.url}`);
     assert.equal(media.status, 200);
+
+    vercelServer = spawn(process.execPath, ["server.js"], {
+      cwd:root,
+      env:{
+        ...process.env,
+        PORT:String(port + 1),
+        VERCEL:"1",
+        DATABASE_URL:"",
+        BMEDIA_SESSION_SECRET:"test-session-secret-long-enough-32",
+        BMEDIA_DATA_DIR:testData
+      },
+      stdio:["ignore", "pipe", "pipe"]
+    });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const vercelApi = await request(`http://127.0.0.1:${port + 1}/api/me`);
+    assert.equal(vercelApi.status, 503);
+    assert.match(vercelApi.data.message, /DATABASE_URL/);
     console.log("✅ Ortak sunucu: kayıt, paylaşım, etkileşim ve yapımcı yetkisi geçti");
   } finally {
     clearTimeout(timer);
     server.kill();
+    vercelServer?.kill();
     if (server.exitCode === null) await new Promise(resolve => server.once("exit", resolve));
+    if (vercelServer?.exitCode === null) await new Promise(resolve => vercelServer.once("exit", resolve));
     fs.rmSync(testData, { recursive:true, force:true });
   }
 }

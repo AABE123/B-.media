@@ -749,15 +749,34 @@ function stopCameraRecording() {
 async function publishVideoBlob(source, audioFile) {
   try {
     const blob = source instanceof Blob ? source : await fetch(source).then(response => response.blob());
-    const query = new URLSearchParams({
+    const metadata = {
       caption:$("#videoCaption").value.trim(),
       audioName:audioFile?.name || ""
-    });
-    await api(`/api/videos?${query}`, {
-      method:"POST",
-      headers:{ "Content-Type":blob.type || "video/webm" },
-      body:blob
-    });
+    };
+    if (typeof __VERCEL__ !== "undefined" && __VERCEL__) {
+      const { upload } = await import("@vercel/blob/client");
+      const extension = ({
+        "video/mp4":".mp4",
+        "video/webm":".webm",
+        "video/quicktime":".mov",
+        "video/ogg":".ogv"
+      })[blob.type.split(";")[0]];
+      if (!extension) throw new Error("MP4, WebM, MOV veya OGV video yükleyin.");
+      await upload(`videos/${crypto.randomUUID()}${extension}`, blob, {
+        access:"public",
+        handleUploadUrl:"/api/videos/upload-token",
+        clientPayload:JSON.stringify(metadata),
+        contentType:blob.type.split(";")[0],
+        multipart:true
+      });
+    } else {
+      const query = new URLSearchParams(metadata);
+      await api(`/api/videos?${query}`, {
+        method:"POST",
+        headers:{ "Content-Type":blob.type || "video/webm" },
+        body:blob
+      });
+    }
     pendingRecordedVideo = null;
     cameraStream?.getTracks().forEach(track => track.stop());
     cameraStream = null;

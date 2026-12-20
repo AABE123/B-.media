@@ -3,8 +3,20 @@
   "version": "1.0.0",
   "private": true,
   "description": "B Media short-video social media prototype",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "node server.js",
-    "test": "node tests/app.test.js"
+    "build": "node scripts/build.js",
+    "test": "npm run build && node tests/app.test.js"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
+    "@vercel/blob": "^3.0.0",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }
