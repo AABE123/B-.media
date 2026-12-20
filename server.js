@@ -728,6 +728,16 @@ async function handleRequest(request, response) {
     return;
   }
   try {
+    const url = new URL(request.url, `http://${request.headers.host}`);
+    if (request.method === "GET" && url.pathname === "/api/health") {
+      json(response, 200, {
+        ok:true,
+        databaseConfigured:Boolean(process.env.DATABASE_URL),
+        sessionConfigured:Boolean(process.env.BMEDIA_SESSION_SECRET && Buffer.byteLength(process.env.BMEDIA_SESSION_SECRET) >= 32),
+        blobConfigured:Boolean(process.env.BLOB_READ_WRITE_TOKEN)
+      });
+      return;
+    }
     if (!process.env.BMEDIA_SESSION_SECRET || Buffer.byteLength(process.env.BMEDIA_SESSION_SECRET) < 32) {
       throw new Error("BMEDIA_SESSION_SECRET en az 32 bayt olmalıdır.");
     }
@@ -736,7 +746,13 @@ async function handleRequest(request, response) {
     console.error("Vercel request failed:", error);
     if (!response.headersSent) {
       json(response, 503, {
-        message:"Sunucu yapılandırması tamamlanamadı. Vercel Logs ve DATABASE_URL / BMEDIA_SESSION_SECRET ayarlarını kontrol edin."
+        message:"Sunucu yapılandırması tamamlanamadı. Vercel Logs ve DATABASE_URL / BMEDIA_SESSION_SECRET ayarlarını kontrol edin.",
+        detail:error.message,
+        required:["DATABASE_URL", "BMEDIA_SESSION_SECRET"],
+        checks:{
+          databaseConfigured:Boolean(process.env.DATABASE_URL),
+          sessionConfigured:Boolean(process.env.BMEDIA_SESSION_SECRET && Buffer.byteLength(process.env.BMEDIA_SESSION_SECRET) >= 32)
+        }
       });
     } else {
       response.destroy(error);

@@ -168,6 +168,9 @@ async function run() {
     const vercelApi = await request(`http://127.0.0.1:${port + 1}/api/me`);
     assert.equal(vercelApi.status, 503);
     assert.match(vercelApi.data.message, /DATABASE_URL/);
+    const vercelHealth = await request(`http://127.0.0.1:${port + 1}/api/health`);
+    assert.equal(vercelHealth.status, 200);
+    assert.equal(vercelHealth.data.databaseConfigured, false);
     console.log("✅ Ortak sunucu: kayıt, paylaşım, etkileşim ve yapımcı yetkisi geçti");
   } finally {
     clearTimeout(timer);
