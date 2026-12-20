@@ -27,6 +27,17 @@ Ardından `http://localhost:8080` adresini açın.
 - Kayıtlı hesaplar arasında yerel mesajlaşma ve sticker/dürtme
 - Her iki tarafın da mesaj attığı üç ardışık günde başlayan sohbet serisi
 
+## Ortak kullanıcı ve içerik sunucusu
+
+Kayıtlar, paylaşılan videolar, takipler, beğeniler, yorumlar ve kaydetmeler sunucunun
+`data/database.json` dosyasında; video dosyaları `data/uploads/` dizininde tutulur.
+`data/` yedeklenmelidir ve Git'e dahil edilmez. Birden fazla uygulama örneği
+kullanılacaksa hepsi aynı `BMEDIA_DATA_DIR` diskini kullanmalıdır.
+
+Yalnızca `alimertbasegmez@gmail.com` e-posta adresiyle kayıt olan kullanıcıya
+sunucu tarafından `producer` rolü atanır. Yapımcı panelindeki video izlenme,
+gün ve izlenme hedefleri değişiklikleri API tarafında da rol kontrolünden geçer.
+
 ## PayTR üretim ayarları
 
 Hesap anahtarlarını proje kökündeki `.env` dosyasına ekleyin:

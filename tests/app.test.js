@@ -1,6 +1,8 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 const root = process.cwd();
@@ -21,7 +23,7 @@ assert.match(html, /Canlı Yayınları İzle/);
 assert.match(js, /data-friend-follow/);
 assert.match(js, /sendGift/);
 assert.match(js, /renderSearch/);
-assert.match(js, /readAsDataURL/);
+assert.match(js, /publishVideoBlob/);
 assert.match(css, /@media \(max-width:600px\)/);
 assert.match(js, /getDisplayMedia/);
 assert.match(js, /getUserMedia/);
@@ -38,9 +40,10 @@ assert.match(html, /id="messagesPage"/);
 assert.doesNotMatch(js, /Şehrin en güzel saatinde/);
 
 const port = 18080;
+const testData = fs.mkdtempSync(path.join(os.tmpdir(), "b-media-test-"));
 const server = spawn(process.execPath, ["server.js"], {
   cwd: root,
-  env: { ...process.env, PORT: String(port) },
+  env: { ...process.env, PORT: String(port), BMEDIA_DATA_DIR:testData },
   stdio: ["ignore", "pipe", "pipe"]
 });
 
@@ -49,51 +52,108 @@ const timer = setTimeout(() => {
   throw new Error("Sunucu zaman aşımına uğradı");
 }, 5000);
 
-async function check(url) {
+async function request(url, { method = "GET", body, cookie, contentType } = {}) {
   return new Promise((resolve, reject) => {
-    http.get(url, response => {
-      let body = "";
-      response.setEncoding("utf8");
-      response.on("data", chunk => body += chunk);
-      response.on("end", () => resolve({ status: response.statusCode, body }));
-    }).on("error", reject);
-  });
-}
-
-async function postJson(url, body) {
-  return new Promise((resolve, reject) => {
-    const request = http.request(url, {
-      method:"POST",
-      headers:{ "Content-Type":"application/json" }
+    const target = new URL(url);
+    const req = http.request(target, {
+      method,
+      headers:{
+        ...(cookie ? { Cookie:cookie } : {}),
+        ...(contentType ? { "Content-Type":contentType } : {})
+      }
     }, response => {
-      let result = "";
+      let responseBody = "";
       response.setEncoding("utf8");
-      response.on("data", chunk => result += chunk);
-      response.on("end", () => resolve({ status:response.statusCode, body:result }));
+      response.on("data", chunk => responseBody += chunk);
+      response.on("end", () => resolve({
+        status:response.statusCode,
+        body:responseBody,
+        data: (() => { try { return JSON.parse(responseBody); } catch (_) { return {}; } })(),
+        cookie:response.headers["set-cookie"]?.[0]?.split(";")[0]
+      }));
     });
-    request.on("error", reject);
-    request.end(JSON.stringify(body));
+    req.on("error", reject);
+    if (body !== undefined) req.write(body);
+    req.end();
   });
 }
 
 async function run() {
   try {
     await new Promise(resolve => setTimeout(resolve, 300));
-    const index = await check(`http://127.0.0.1:${port}/`);
-    const styles = await check(`http://127.0.0.1:${port}/styles.css`);
-    const script = await check(`http://127.0.0.1:${port}/app.js`);
-    const manifest = await check(`http://127.0.0.1:${port}/manifest.webmanifest`);
-    const payment = await postJson(`http://127.0.0.1:${port}/api/paytr/create`, { coins:100 });
+    const base = `http://127.0.0.1:${port}`;
+    const index = await request(`${base}/`);
+    const styles = await request(`${base}/styles.css`);
+    const script = await request(`${base}/app.js`);
+    const manifest = await request(`${base}/manifest.webmanifest`);
     assert.equal(index.status, 200);
     assert.equal(styles.status, 200);
     assert.equal(script.status, 200);
     assert.equal(manifest.status, 200);
-    assert.equal(payment.status, 503);
     assert.match(index.body, /id="authScreen"/);
-    console.log("✅ Dosya kontrolleri ve 8080 sunucu yanıtı geçti");
+    assert.equal((await request(`${base}/api/me`)).status, 401);
+
+    const creator = await request(`${base}/api/auth/register`, {
+      method:"POST",
+      contentType:"application/json",
+      body:JSON.stringify({
+        email:"creator@example.test",
+        name:"Video Creator",
+        password:"creator-pass-123",
+        role:"producer",
+        admin:true
+      })
+    });
+    assert.equal(creator.status, 201);
+    assert.equal(creator.data.user.role, "user");
+    const creatorCookie = creator.cookie;
+    const producer = await request(`${base}/api/auth/register`, {
+      method:"POST",
+      contentType:"application/json",
+      body:JSON.stringify({ email:"alimertbasegmez@gmail.com", name:"Producer", password:"producer-pass-123" })
+    });
+    assert.equal(producer.data.user.role, "producer");
+    const producerCookie = producer.cookie;
+
+    const upload = await request(`${base}/api/videos?caption=Paylasilan+video`, {
+      method:"POST",
+      cookie:creatorCookie,
+      contentType:"video/mp4",
+      body:Buffer.from("test video bytes")
+    });
+    assert.equal(upload.status, 201);
+    const videoId = upload.data.video.id;
+
+    const unauthorizedProducerAccess = await request(`${base}/api/producer/videos`, { cookie:creatorCookie });
+    assert.equal(unauthorizedProducerAccess.status, 403);
+    const producerUpdate = await request(`${base}/api/producer/videos/${videoId}`, {
+      method:"PATCH",
+      cookie:producerCookie,
+      contentType:"application/json",
+      body:JSON.stringify({ views:42, goalDays:3, goalViews:500 })
+    });
+    assert.equal(producerUpdate.status, 200);
+    assert.equal(producerUpdate.data.video.views, 42);
+
+    const like = await request(`${base}/api/videos/${videoId}/like`, { method:"POST", cookie:producerCookie, contentType:"application/json", body:"{}" });
+    const comment = await request(`${base}/api/videos/${videoId}/comments`, { method:"POST", cookie:producerCookie, contentType:"application/json", body:JSON.stringify({ text:"Güzel video!" }) });
+    const follow = await request(`${base}/api/users/${creator.data.user.id}/follow`, { method:"POST", cookie:producerCookie, contentType:"application/json", body:"{}" });
+    assert.equal(like.data.liked, true);
+    assert.equal(comment.status, 201);
+    assert.equal(follow.data.following, true);
+
+    const producerFeed = await request(`${base}/api/me`, { cookie:producerCookie });
+    assert.equal(producerFeed.data.videos[0].likes, 1);
+    assert.equal(producerFeed.data.videos[0].comments, 1);
+    assert.equal(producerFeed.data.videos[0].views, 42);
+    const media = await request(`${base}${upload.data.video.url}`);
+    assert.equal(media.status, 200);
+    console.log("✅ Ortak sunucu: kayıt, paylaşım, etkileşim ve yapımcı yetkisi geçti");
   } finally {
     clearTimeout(timer);
     server.kill();
+    if (server.exitCode === null) await new Promise(resolve => server.once("exit", resolve));
+    fs.rmSync(testData, { recursive:true, force:true });
   }
 }
 

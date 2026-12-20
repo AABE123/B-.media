@@ -44,12 +44,13 @@ const seedVideos = [
 function loadStore() {
   try {
     const saved = JSON.parse(localStorage.getItem("bibak-store"));
-    if (saved) Object.assign(state, saved);
+    if (saved) {
+      state.chats = saved.chats || {};
+      state.coins = Number(saved.coins) || 0;
+    }
   } catch (_) {}
-  state.users = (state.users || []).filter(user =>
-    user.real && !/^u[1-4]$/.test(user.id)
-  );
-  state.uploadedVideos ||= [];
+  state.users = [];
+  state.uploadedVideos = [];
   state.comments ||= {};
   state.chats ||= {};
   state.likes ||= {};
@@ -63,19 +64,25 @@ function loadStore() {
 
 function saveStore() {
   localStorage.setItem("bibak-store", JSON.stringify({
-    users: state.users,
-    currentUser: state.currentUser,
-    following: state.following,
-    followers: state.followers,
-    friends: state.friends,
     coins: state.coins,
-    uploadedVideos: state.uploadedVideos,
-    comments: state.comments,
-    chats: state.chats,
-    likes: state.likes,
-    saved: state.saved,
-    viewGoals: state.viewGoals
+    chats: state.chats
   }));
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    credentials:"same-origin",
+    ...options,
+    headers:{
+      ...(options.body instanceof Blob ? {} : { "Content-Type":"application/json" }),
+      ...(options.headers || {})
+    }
+  });
+  let data;
+  try { data = await response.json(); }
+  catch (_) { data = {}; }
+  if (!response.ok) throw new Error(data.message || `Sunucu hatası (${response.status})`);
+  return data;
 }
 
 function toast(message) {
@@ -99,14 +106,7 @@ function getUser(id) {
 }
 
 function getFeedVideos() {
-  const seeds = seedVideos.map(video => ({ ...video }));
-  const uploads = state.uploadedVideos.map(video => ({ ...video, url: video.url || "" }));
-  const feed = [...uploads, ...seeds];
-  return feed.sort((a,b) => {
-    const aFriend = state.friends.includes(a.userId) ? 1 : 0;
-    const bFriend = state.friends.includes(b.userId) ? 1 : 0;
-    return bFriend - aFriend;
-  });
+  return state.uploadedVideos;
 }
 
 function setupAuth() {
@@ -120,58 +120,34 @@ function setupAuth() {
   }));
   $("#authForm").addEventListener("submit", event => {
     event.preventDefault();
-    const email = $("#email").value.trim();
-    const password = $("#password").value;
-    const name = $("#displayName").value.trim();
-    $("#authError").textContent = "";
-    if (!email || password.length < 4) {
-      $("#authError").textContent = "E-posta ve en az 4 karakterlik şifre gerekli.";
-      return;
-    }
-    if (state.authMode === "register") {
-      if (!name) {
-        $("#authError").textContent = "Bir kullanıcı adı gir.";
-        return;
+    (async () => {
+      const email = $("#email").value.trim();
+      const password = $("#password").value;
+      const name = $("#displayName").value.trim();
+      $("#authError").textContent = "";
+      try {
+        const result = await api(`/api/auth/${state.authMode === "register" ? "register" : "login"}`, {
+          method:"POST",
+          body:JSON.stringify({ email, password, name })
+        });
+        state.currentUser = result.user;
+        await enterApp();
+      } catch (error) {
+        $("#authError").textContent = error.message;
       }
-      const exists = state.users.some(user => user.email === email);
-      if (exists) {
-        $("#authError").textContent = "Bu e-posta zaten kayıtlı.";
-        return;
-      }
-      const isFirst = state.users.filter(user => user.registered).length === 0;
-      const user = {
-        id:`u${Date.now()}`,
-        name,
-        handle:name.toLowerCase().replace(/[^a-z0-9ğüşıöç]/gi,"").replace(/ğ/g,"g").replace(/ü/g,"u").replace(/ş/g,"s").replace(/ı/g,"i").replace(/ö/g,"o").replace(/ç/g,"c") || "kullanici",
-        email,
-        password,
-        avatar:avatars[state.users.length % avatars.length],
-        real:true,
-        registered:true,
-        admin:isFirst
-      };
-      state.users.push(user);
-      state.currentUser = user;
-      if (isFirst) toast("İlk hesap: izlenme hedeflerini belirleyebilirsin.");
-    } else {
-      let user = state.users.find(item => item.email === email && item.password === password);
-      if (!user) {
-        const seed = state.users.find(item => item.email === email);
-        if (seed) {
-          $("#authError").textContent = "Şifre hatalı.";
-          return;
-        }
-        $("#authError").textContent = "Hesap bulunamadı. Önce kayıt ol.";
-        return;
-      }
-      state.currentUser = user;
-    }
-    saveStore();
-    enterApp();
+    })();
   });
 }
 
-function enterApp() {
+async function enterApp() {
+  const data = await api("/api/me");
+  state.currentUser = data.user;
+  state.users = data.users;
+  state.following = data.follows;
+  state.friends = data.friends;
+  state.uploadedVideos = data.videos;
+  state.saved = Object.fromEntries(data.savedVideoIds.map(id => [id, true]));
+  state.likes = Object.fromEntries(data.videos.filter(video => video.liked).map(video => [video.id, true]));
   $("#authScreen").style.display = "none";
   $("#app").hidden = false;
   updateProfileAvatar();
@@ -215,8 +191,8 @@ function renderFeed() {
   state.activeVideo = index;
   const video = videos[index];
   const user = getUser(video.userId);
-  const liked = !!state.likes[video.id];
-  const saved = !!state.saved[video.id];
+  const liked = !!video.liked;
+  const saved = !!video.saved;
   $("#feedPage").innerHTML = `
     <div class="feed-stage">
       <article class="video-card">
@@ -280,18 +256,18 @@ function bindFeedActions() {
   $$("[data-open-live]").forEach(button => button.addEventListener("click", () => {
     openPage("live");
   }));
-  $$("[data-like]").forEach(btn => btn.addEventListener("click", () => {
-    const id = btn.dataset.like;
-    state.likes[id] = !state.likes[id];
-    saveStore();
-    renderFeed();
+  $$("[data-like]").forEach(btn => btn.addEventListener("click", async () => {
+    try {
+      await api(`/api/videos/${btn.dataset.like}/like`, { method:"POST", body:"{}" });
+      await enterApp();
+    } catch (error) { toast(error.message); }
   }));
-  $$("[data-save]").forEach(btn => btn.addEventListener("click", () => {
-    const id = btn.dataset.save;
-    state.saved[id] = !state.saved[id];
-    saveStore();
-    toast(state.saved[id] ? "Videoya kaydedildi." : "Kayıt kaldırıldı.");
-    renderFeed();
+  $$("[data-save]").forEach(btn => btn.addEventListener("click", async () => {
+    try {
+      const { saved } = await api(`/api/videos/${btn.dataset.save}/save`, { method:"POST", body:"{}" });
+      toast(saved ? "Videoya kaydedildi." : "Kayıt kaldırıldı.");
+      await enterApp();
+    } catch (error) { toast(error.message); }
   }));
   $$("[data-share]").forEach(btn => btn.addEventListener("click", async () => {
     try {
@@ -301,27 +277,12 @@ function bindFeedActions() {
     } catch (_) {}
   }));
   $$("[data-comments]").forEach(btn => btn.addEventListener("click", () => openComments(btn.dataset.comments)));
-  $$("[data-follow]").forEach(btn => btn.addEventListener("click", () => {
-    const id = btn.dataset.follow;
-    if (state.following.includes(id)) {
-      state.following = state.following.filter(item => item !== id);
-      state.friends = state.friends.filter(item => item !== id);
-      state.followers[id] = (state.followers[id] || []).filter(userId => userId !== state.currentUser.id);
-    } else {
-      state.following.push(id);
-      state.followers[id] ||= [];
-      if (!state.followers[id].includes(state.currentUser.id)) state.followers[id].push(state.currentUser.id);
-      const mutual = (state.followers[state.currentUser.id] || []).includes(id);
-      if (mutual && !state.friends.includes(id)) {
-        state.friends.push(id);
-        toast("Yeni arkadaşınız oldu!");
-      } else if (!mutual) {
-        toast("Takip edilmeye başlandı.");
-      }
-    }
-    saveStore();
-    renderFeed();
-    renderFriends();
+  $$("[data-follow]").forEach(btn => btn.addEventListener("click", async () => {
+    try {
+      const result = await api(`/api/users/${btn.dataset.follow}/follow`, { method:"POST", body:"{}" });
+      toast(result.friend ? "Yeni arkadaşınız oldu!" : result.following ? "Takip edilmeye başlandı." : "Takip bırakıldı.");
+      await enterApp();
+    } catch (error) { toast(error.message); }
   }));
   $$("[data-feed-nav]").forEach(btn => btn.addEventListener("click", () => {
     const change = Number(btn.dataset.feedNav);
@@ -330,34 +291,40 @@ function bindFeedActions() {
   }));
 }
 
-function openComments(videoId) {
+async function openComments(videoId) {
   $("#commentsModal").hidden = false;
   $("#commentsModal").dataset.video = videoId;
-  renderComments(videoId);
+  try {
+    const data = await api(`/api/videos/${videoId}/comments`);
+    renderComments(data.comments);
+  } catch (error) {
+    $("#commentsList").innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
+  }
   $("#commentInput").focus();
 }
 
-function renderComments(videoId) {
-  const comments = state.comments[videoId] || [];
+function renderComments(comments) {
   $("#commentsList").innerHTML = comments.length ? comments.map(comment => `
     <div class="comment">
       <div class="comment-avatar"></div>
-      <div><b>@${escapeHtml(comment.name)}</b><p>${escapeHtml(comment.text)}</p></div>
+      <div><b>@${escapeHtml(comment.user?.handle || "kullanıcı")}</b><p>${escapeHtml(comment.text)}</p></div>
     </div>`).join("") : `<div class="empty-state">İlk yorumu sen bırak.</div>`;
 }
 
 function setupComments() {
-  $("#commentForm").addEventListener("submit", event => {
+  $("#commentForm").addEventListener("submit", async event => {
     event.preventDefault();
     const input = $("#commentInput");
     const text = input.value.trim();
     if (!text) return;
     const videoId = $("#commentsModal").dataset.video;
-    state.comments[videoId] ||= [];
-    state.comments[videoId].push({ name:state.currentUser.handle, text });
-    input.value = "";
-    saveStore();
-    renderComments(videoId);
+    try {
+      await api(`/api/videos/${videoId}/comments`, { method:"POST", body:JSON.stringify({ text }) });
+      input.value = "";
+      const data = await api(`/api/videos/${videoId}/comments`);
+      renderComments(data.comments);
+      await enterApp();
+    } catch (error) { toast(error.message); }
   });
 }
 
@@ -393,7 +360,7 @@ function renderSearch(query = "") {
 
 function renderFriends() {
   const users = state.users.filter(user => user.real && user.id !== state.currentUser?.id);
-  $("#friendList").innerHTML = users.map(user => {
+  $("#friendList").innerHTML = users.length ? users.map(user => {
     const following = state.following.includes(user.id);
     const friend = state.friends.includes(user.id);
     return `<div class="user-card">
@@ -401,27 +368,14 @@ function renderFriends() {
       <div class="info"><strong>${escapeHtml(user.name)}</strong><span>${friend ? "Arkadaş" : following ? "Takiptesiniz" : "@"+escapeHtml(user.handle)}</span></div>
       <button class="follow-btn ${following ? "following" : ""}" data-friend-follow="${user.id}">${following ? "Takiptesin" : "Takip Et"}</button>
     </div>`;
-  }).join("");
-  $$("[data-friend-follow]").forEach(btn => btn.addEventListener("click", () => {
-    const id = btn.dataset.friendFollow;
-    if (state.following.includes(id)) {
-      state.following = state.following.filter(item => item !== id);
-      state.friends = state.friends.filter(item => item !== id);
-      state.followers[id] = (state.followers[id] || []).filter(userId => userId !== state.currentUser.id);
-    } else {
-      state.following.push(id);
-      state.followers[id] ||= [];
-      if (!state.followers[id].includes(state.currentUser.id)) state.followers[id].push(state.currentUser.id);
-      const mutual = (state.followers[state.currentUser.id] || []).includes(id);
-      if (mutual && !state.friends.includes(id)) {
-        state.friends.push(id);
-        toast("Arkadaş olarak eklendi.");
-      } else if (!mutual) {
-        toast("Takip edilmeye başlandı.");
-      }
-    }
-    saveStore();
-    renderFriends();
+  }).join("") : `<div class="empty-state">Henüz başka kayıtlı kullanıcı yok.</div>`;
+  $$("[data-friend-follow]").forEach(btn => btn.addEventListener("click", async () => {
+    try {
+      const result = await api(`/api/users/${btn.dataset.friendFollow}/follow`, { method:"POST", body:"{}" });
+      toast(result.friend ? "Arkadaş olarak eklendi." : result.following ? "Takip edilmeye başlandı." : "Takip bırakıldı.");
+      await enterApp();
+      openPage("friends");
+    } catch (error) { toast(error.message); }
   }));
 }
 
@@ -565,29 +519,55 @@ function renderProfile() {
       </div>
       <button class="logout-btn" id="logoutButton">Çıkış Yap</button>
     </div>
-    ${user.admin ? `
+    ${user.role === "producer" ? `
       <div class="admin-panel">
-        <h3>Yönetici: İzlenme hedefi</h3>
-        <div class="admin-row">
-          <input id="goalDays" type="number" min="1" max="365" value="${state.viewGoals.days}" aria-label="Gün" />
-          <input id="goalViews" type="number" min="1" value="${state.viewGoals.views}" aria-label="İzlenme" />
-          <button id="saveGoals">Kaydet</button>
-        </div>
+        <h3>Yapımcı paneli · İzlenmeleri yönet</h3>
+        <div id="producerVideoList" class="producer-video-list">Gönderiler yükleniyor...</div>
       </div>` : ""}
   `;
-  $("#logoutButton").addEventListener("click", () => {
-    state.currentUser = null;
-    saveStore();
-    location.reload();
+  $("#logoutButton").addEventListener("click", async () => {
+    try { await api("/api/auth/logout", { method:"POST", body:"{}" }); }
+    finally { state.currentUser = null; location.reload(); }
   });
-  if (user.admin) $("#saveGoals").addEventListener("click", () => {
-    state.viewGoals = {
-      days: Math.max(1, Number($("#goalDays").value) || 7),
-      views: Math.max(1, Number($("#goalViews").value) || 10000)
-    };
-    saveStore();
-    toast(`Hedef: ${state.viewGoals.days} gün / ${formatNumber(state.viewGoals.views)} izlenme`);
-  });
+  if (user.role === "producer") renderProducerVideos();
+}
+
+async function renderProducerVideos() {
+  const list = $("#producerVideoList");
+  if (!list) return;
+  try {
+    const data = await api("/api/producer/videos");
+    list.innerHTML = data.videos.length ? data.videos.map(video => `
+      <form class="producer-video-row" data-producer-video="${video.id}">
+        <div class="producer-video-title">
+          <strong>${escapeHtml(video.author?.handle ? `@${video.author.handle}` : "Kullanıcı")} · ${escapeHtml(video.caption || "Gönderi")}</strong>
+          <span>${new Date(video.createdAt).toLocaleDateString("tr-TR")}</span>
+        </div>
+        <label>İzlenme<input name="views" type="number" min="0" value="${video.views}" /></label>
+        <label>Gün<input name="goalDays" type="number" min="1" max="365" value="${video.goalDays}" /></label>
+        <label>Hedef<input name="goalViews" type="number" min="1" value="${video.goalViews}" /></label>
+        <button type="submit">Kaydet</button>
+      </form>`).join("") : `<div class="empty-state">Yönetilecek gönderi yok.</div>`;
+    $$("[data-producer-video]").forEach(form => form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const values = Object.fromEntries(new FormData(form));
+      try {
+        await api(`/api/producer/videos/${form.dataset.producerVideo}`, {
+          method:"PATCH",
+          body:JSON.stringify({
+            views:Number(values.views),
+            goalDays:Number(values.goalDays),
+            goalViews:Number(values.goalViews)
+          })
+        });
+        toast("Gönderi izlenme bilgileri güncellendi.");
+        await enterApp();
+        openPage("profile");
+      } catch (error) { toast(error.message); }
+    }));
+  } catch (error) {
+    list.textContent = error.message;
+  }
 }
 
 function followingCount() {
@@ -703,9 +683,7 @@ function setupModals() {
     if (pendingRecordedVideo) {
       publishVideoBlob(pendingRecordedVideo, audioFile);
     } else if (file) {
-      const reader = new FileReader();
-      reader.addEventListener("load", () => publishVideoBlob(reader.result, audioFile));
-      reader.readAsDataURL(file);
+      publishVideoBlob(file, audioFile);
     }
   });
 }
@@ -748,9 +726,9 @@ function startCameraRecording() {
   });
   mediaRecorder.addEventListener("stop", () => {
     const blob = new Blob(recordedChunks, { type:mediaRecorder.mimeType || "video/webm" });
-    pendingRecordedVideo = URL.createObjectURL(blob);
+    pendingRecordedVideo = blob;
     $("#cameraPreview").srcObject = null;
-    $("#cameraPreview").src = pendingRecordedVideo;
+    $("#cameraPreview").src = URL.createObjectURL(blob);
     $("#cameraPreview").controls = true;
     $("#publishVideo").disabled = false;
   });
@@ -768,36 +746,34 @@ function stopCameraRecording() {
   $("#cameraPreview").controls = true;
 }
 
-function publishVideoBlob(url, audioFile) {
-  state.uploadedVideos.unshift({
-    id:`v${Date.now()}`,
-    userId:state.currentUser.id,
-    caption:$("#videoCaption").value.trim(),
-    likes:0,
-    comments:0,
-    views:0,
-    url,
-    audioName:audioFile?.name || "",
-    originalSound:audioFile ? "" : "Orijinal Ses"
-  });
+async function publishVideoBlob(source, audioFile) {
   try {
-    saveStore();
-  } catch (_) {
-    state.uploadedVideos[0].url = url;
-    saveStore();
+    const blob = source instanceof Blob ? source : await fetch(source).then(response => response.blob());
+    const query = new URLSearchParams({
+      caption:$("#videoCaption").value.trim(),
+      audioName:audioFile?.name || ""
+    });
+    await api(`/api/videos?${query}`, {
+      method:"POST",
+      headers:{ "Content-Type":blob.type || "video/webm" },
+      body:blob
+    });
+    pendingRecordedVideo = null;
+    cameraStream?.getTracks().forEach(track => track.stop());
+    cameraStream = null;
+    $("#videoModal").hidden = true;
+    $("#videoFile").value = "";
+    $("#audioFile").value = "";
+    $("#audioPreview").hidden = true;
+    $("#videoCaption").value = "";
+    $("#publishVideo").disabled = true;
+    state.activeVideo = 0;
+    await enterApp();
+    openPage("feed");
+    toast("Video tüm kullanıcılara yayımlandı.");
+  } catch (error) {
+    toast(error.message);
   }
-  stopCameraRecorder();
-  pendingRecordedVideo = null;
-  $("#videoModal").hidden = true;
-  $("#videoFile").value = "";
-  $("#audioFile").value = "";
-  $("#audioPreview").hidden = true;
-  $("#videoCaption").value = "";
-  $("#publishVideo").disabled = true;
-  state.activeVideo = 0;
-  openPage("feed");
-  renderFeed();
-  toast(audioFile ? "Video müzikle yayımlandı." : "Video orijinal sesle yayımlandı.");
 }
 
 function renderLive() {
@@ -990,7 +966,11 @@ setupComments();
 setupNavigation();
 setupModals();
 
-if (state.currentUser) enterApp();
+fetch("/api/me", { credentials:"same-origin" })
+  .then(response => response.ok ? enterApp() : null)
+  .catch(() => {
+    $("#authError").textContent = "Sunucu bağlantısı kurulamadı. Yenileyip tekrar deneyin.";
+  });
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {

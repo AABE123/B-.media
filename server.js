@@ -13,16 +13,96 @@ try {
   }
 } catch (_) {}
 const port = Number(process.env.PORT) || 8080;
+const dataDirectory = path.resolve(process.env.BMEDIA_DATA_DIR || path.join(root, "data"));
+const uploadsDirectory = path.join(dataDirectory, "uploads");
+const databaseFile = path.join(dataDirectory, "database.json");
+const producerEmail = "alimertbasegmez@gmail.com";
 const types = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
-  ".webmanifest": "application/manifest+json"
+  ".webmanifest": "application/manifest+json",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".ogv": "video/ogg"
 };
 
 const pendingPayments = new Map();
+const sessions = new Map();
+fs.mkdirSync(uploadsDirectory, { recursive:true });
+
+function readDatabase() {
+  if (!fs.existsSync(databaseFile)) {
+    return { users:[], videos:[], follows:[], comments:[], saved:[] };
+  }
+  const parsed = JSON.parse(fs.readFileSync(databaseFile, "utf8"));
+  return {
+    users:Array.isArray(parsed.users) ? parsed.users : [],
+    videos:Array.isArray(parsed.videos) ? parsed.videos : [],
+    follows:Array.isArray(parsed.follows) ? parsed.follows : [],
+    comments:Array.isArray(parsed.comments) ? parsed.comments : [],
+    saved:Array.isArray(parsed.saved) ? parsed.saved : []
+  };
+}
+
+let database = readDatabase();
+
+function persistDatabase() {
+  const tempFile = `${databaseFile}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(database), { mode:0o600 });
+  fs.renameSync(tempFile, databaseFile);
+}
+
+function publicUser(user, includeEmail = false) {
+  return {
+    id:user.id,
+    name:user.name,
+    handle:user.handle,
+    ...(includeEmail ? { email:user.email } : {}),
+    role:user.email.toLowerCase() === producerEmail ? "producer" : "user",
+    real:true
+  };
+}
+
+function cookieMap(request) {
+  return Object.fromEntries((request.headers.cookie || "").split(";").map(item => {
+    const [key, ...value] = item.trim().split("=");
+    return [key, value.join("=")];
+  }).filter(([key]) => key));
+}
+
+function authenticatedUser(request) {
+  const token = cookieMap(request).bmedia_session;
+  const userId = token && sessions.get(token);
+  return userId ? database.users.find(user => user.id === userId) || null : null;
+}
+
+function setSession(response, request, userId) {
+  const token = crypto.randomBytes(32).toString("base64url");
+  sessions.set(token, userId);
+  const secure = request.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
+  response.setHeader("Set-Cookie", `bmedia_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800${secure}`);
+}
+
+function videoForViewer(video, viewer) {
+  const author = database.users.find(user => user.id === video.userId);
+  return {
+    ...video,
+    author:author ? publicUser(author) : null,
+    likes:video.likes.length,
+    comments:database.comments.filter(comment => comment.videoId === video.id).length,
+    liked:video.likes.includes(viewer.id),
+    saved:database.saved.some(item => item.userId === viewer.id && item.videoId === video.id),
+    following:database.follows.some(item => item.followerId === viewer.id && item.followedId === video.userId)
+  };
+}
+
+function parseCookies(request) {
+  return cookieMap(request);
+}
 
 function readJson(request) {
   return new Promise((resolve, reject) => {
@@ -69,6 +149,271 @@ function postForm(url, fields) {
 http.createServer(async (request, response) => {
   const url = new URL(request.url, `http://${request.headers.host}`);
   const urlPath = decodeURIComponent(url.pathname);
+
+  if (request.method === "POST" && urlPath === "/api/auth/register") {
+    try {
+      const body = await readJson(request);
+      const email = String(body.email || "").trim().toLowerCase();
+      const name = String(body.name || "").trim().slice(0, 40);
+      const password = String(body.password || "");
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8 || name.length < 2) {
+        json(response, 400, { message:"Geçerli e-posta, en az 8 karakter şifre ve en az 2 karakter ad girin." });
+        return;
+      }
+      if (database.users.some(user => user.email === email)) {
+        json(response, 409, { message:"Bu e-posta zaten kayıtlı." });
+        return;
+      }
+      const baseHandle = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 20) || "kullanici";
+      let handle = baseHandle;
+      while (database.users.some(user => user.handle === handle)) {
+        handle = `${baseHandle.slice(0, 15)}${crypto.randomBytes(2).toString("hex")}`;
+      }
+      const salt = crypto.randomBytes(16).toString("hex");
+      const passwordHash = crypto.scryptSync(password, salt, 64).toString("hex");
+      const user = {
+        id:crypto.randomUUID(),
+        email,
+        name,
+        handle,
+        salt,
+        passwordHash,
+        createdAt:new Date().toISOString()
+      };
+      database.users.push(user);
+      persistDatabase();
+      setSession(response, request, user.id);
+      json(response, 201, { user:publicUser(user, true) });
+    } catch (error) {
+      json(response, 500, { message:"Hesap oluşturulamadı." });
+    }
+    return;
+  }
+
+  if (request.method === "POST" && urlPath === "/api/auth/login") {
+    try {
+      const body = await readJson(request);
+      const email = String(body.email || "").trim().toLowerCase();
+      const user = database.users.find(item => item.email === email);
+      if (!user || typeof body.password !== "string") {
+        json(response, 401, { message:"E-posta veya şifre hatalı." });
+        return;
+      }
+      const candidate = crypto.scryptSync(body.password, user.salt, 64);
+      const expected = Buffer.from(user.passwordHash, "hex");
+      if (candidate.length !== expected.length || !crypto.timingSafeEqual(candidate, expected)) {
+        json(response, 401, { message:"E-posta veya şifre hatalı." });
+        return;
+      }
+      setSession(response, request, user.id);
+      json(response, 200, { user:publicUser(user, true) });
+    } catch (_) {
+      json(response, 400, { message:"Giriş isteği okunamadı." });
+    }
+    return;
+  }
+
+  if (urlPath.startsWith("/api/") && !urlPath.startsWith("/api/paytr/")) {
+    const user = authenticatedUser(request);
+    if (!user) {
+      json(response, 401, { message:"Bu işlem için giriş yapın." });
+      return;
+    }
+
+    if (request.method === "GET" && urlPath === "/api/me") {
+      json(response, 200, {
+        user:publicUser(user, true),
+        users:database.users.map(publicUser),
+        follows:database.follows.filter(item => item.followerId === user.id).map(item => item.followedId),
+        friends:database.follows.filter(item => item.followerId === user.id)
+          .map(item => item.followedId)
+          .filter(id => database.follows.some(item => item.followerId === id && item.followedId === user.id)),
+        videos:database.videos.slice().sort((a,b) => b.createdAt.localeCompare(a.createdAt))
+          .map(video => videoForViewer(video, user)),
+        savedVideoIds:database.saved.filter(item => item.userId === user.id).map(item => item.videoId)
+      });
+      return;
+    }
+
+    if (request.method === "POST" && urlPath === "/api/auth/logout") {
+      const token = parseCookies(request).bmedia_session;
+      if (token) sessions.delete(token);
+      response.setHeader("Set-Cookie", "bmedia_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+      json(response, 200, { ok:true });
+      return;
+    }
+
+    if (request.method === "POST" && urlPath === "/api/videos") {
+      const contentType = String(request.headers["content-type"] || "");
+      const extension = ({ "video/mp4":".mp4", "video/webm":".webm", "video/quicktime":".mov", "video/ogg":".ogv" })[contentType.split(";")[0]];
+      if (!extension) {
+        json(response, 415, { message:"MP4, WebM, MOV veya OGV video yükleyin." });
+        return;
+      }
+      const filename = `${crypto.randomUUID()}${extension}`;
+      const filePath = path.join(uploadsDirectory, filename);
+      let size = 0;
+      let tooLarge = false;
+      const output = fs.createWriteStream(filePath, { flags:"wx", mode:0o600 });
+      request.on("data", chunk => {
+        size += chunk.length;
+        if (size > 100 * 1024 * 1024 && !tooLarge) {
+          tooLarge = true;
+          request.unpipe(output);
+          output.destroy();
+          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+          json(response, 413, { message:"Video 100 MB sınırını aşıyor." });
+          request.resume();
+        }
+      });
+      request.pipe(output);
+      output.on("finish", () => {
+        if (tooLarge) return;
+        if (!size) {
+          fs.unlinkSync(filePath);
+          json(response, 400, { message:"Boş video yüklenemez." });
+          return;
+        }
+        const video = {
+          id:crypto.randomUUID(),
+          userId:user.id,
+          caption:String(url.searchParams.get("caption") || "").slice(0,180),
+          url:`/uploads/${filename}`,
+          views:0,
+          goalDays:7,
+          goalViews:10000,
+          audioName:String(url.searchParams.get("audioName") || "").slice(0,120),
+          likes:[],
+          createdAt:new Date().toISOString()
+        };
+        database.videos.push(video);
+        persistDatabase();
+        json(response, 201, { video:videoForViewer(video, user) });
+      });
+      output.on("error", () => {
+        if (tooLarge) return;
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        if (!response.headersSent) json(response, 500, { message:"Video sunucuya kaydedilemedi." });
+      });
+      request.on("error", () => {
+        output.destroy();
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      });
+      return;
+    }
+
+    const videoMatch = urlPath.match(/^\/api\/videos\/([0-9a-f-]+)(?:\/(like|save|comments))?$/i);
+    if (videoMatch) {
+      const [, videoId, action] = videoMatch;
+      const video = database.videos.find(item => item.id === videoId);
+      if (!video) {
+        json(response, 404, { message:"Video bulunamadı." });
+        return;
+      }
+      if (request.method === "GET" && action === "comments") {
+        json(response, 200, {
+          comments:database.comments.filter(comment => comment.videoId === videoId).map(comment => ({
+            ...comment,
+            user:publicUser(database.users.find(item => item.id === comment.userId))
+          }))
+        });
+        return;
+      }
+      if (request.method === "POST" && action === "like") {
+        const index = video.likes.indexOf(user.id);
+        if (index >= 0) video.likes.splice(index, 1);
+        else video.likes.push(user.id);
+        persistDatabase();
+        json(response, 200, { liked:index < 0, likes:video.likes.length });
+        return;
+      }
+      if (request.method === "POST" && action === "save") {
+        const index = database.saved.findIndex(item => item.userId === user.id && item.videoId === videoId);
+        if (index >= 0) database.saved.splice(index, 1);
+        else database.saved.push({ userId:user.id, videoId });
+        persistDatabase();
+        json(response, 200, { saved:index < 0 });
+        return;
+      }
+      if (request.method === "POST" && action === "comments") {
+        const body = await readJson(request);
+        const text = String(body.text || "").trim().slice(0,160);
+        if (!text) {
+          json(response, 400, { message:"Yorum boş olamaz." });
+          return;
+        }
+        const comment = { id:crypto.randomUUID(), videoId, userId:user.id, text, createdAt:new Date().toISOString() };
+        database.comments.push(comment);
+        persistDatabase();
+        json(response, 201, { comment:{ ...comment, user:publicUser(user) } });
+        return;
+      }
+    }
+
+    const followMatch = urlPath.match(/^\/api\/users\/([0-9a-f-]+)\/follow$/i);
+    if (request.method === "POST" && followMatch) {
+      const targetId = followMatch[1];
+      if (targetId === user.id || !database.users.some(item => item.id === targetId)) {
+        json(response, 404, { message:"Kullanıcı bulunamadı." });
+        return;
+      }
+      const index = database.follows.findIndex(item => item.followerId === user.id && item.followedId === targetId);
+      if (index >= 0) database.follows.splice(index, 1);
+      else database.follows.push({ followerId:user.id, followedId:targetId });
+      persistDatabase();
+      const following = index < 0;
+      const mutual = database.follows.some(item => item.followerId === targetId && item.followedId === user.id);
+      json(response, 200, { following, friend:following && mutual });
+      return;
+    }
+
+    if (urlPath.startsWith("/api/producer/")) {
+      if (publicUser(user).role !== "producer") {
+        json(response, 403, { message:"Bu işlem yalnızca yapımcı hesabına açıktır." });
+        return;
+      }
+      if (request.method === "GET" && urlPath === "/api/producer/videos") {
+        json(response, 200, {
+          videos:database.videos.map(video => ({
+            ...video,
+            author:publicUser(database.users.find(item => item.id === video.userId))
+          }))
+        });
+        return;
+      }
+      const manageVideo = urlPath.match(/^\/api\/producer\/videos\/([0-9a-f-]+)$/i);
+      if (request.method === "PATCH" && manageVideo) {
+        const video = database.videos.find(item => item.id === manageVideo[1]);
+        if (!video) {
+          json(response, 404, { message:"Video bulunamadı." });
+          return;
+        }
+        const body = await readJson(request);
+        if (body.views !== undefined) video.views = Math.max(0, Math.floor(Number(body.views) || 0));
+        if (body.goalDays !== undefined) video.goalDays = Math.min(365, Math.max(1, Math.floor(Number(body.goalDays) || 1)));
+        if (body.goalViews !== undefined) video.goalViews = Math.max(1, Math.floor(Number(body.goalViews) || 1));
+        persistDatabase();
+        json(response, 200, { video:videoForViewer(video, user) });
+        return;
+      }
+      json(response, 404, { message:"Yapımcı uç noktası bulunamadı." });
+      return;
+    }
+
+    if (request.method === "GET" && urlPath === "/api/feed") {
+      const follows = new Set(database.follows.filter(item => item.followerId === user.id).map(item => item.followedId));
+      const videos = database.videos.slice().sort((a,b) => {
+        const followPriority = Number(follows.has(b.userId)) - Number(follows.has(a.userId));
+        return followPriority || b.createdAt.localeCompare(a.createdAt);
+      }).map(video => videoForViewer(video, user));
+      json(response, 200, { videos });
+      return;
+    }
+
+    json(response, 404, { message:"API adresi bulunamadı." });
+    return;
+  }
 
   if (request.method === "POST" && urlPath === "/api/paytr/create") {
     try {
@@ -163,6 +508,22 @@ http.createServer(async (request, response) => {
       response.writeHead(400, { "Content-Type":"text/plain" });
       response.end("FAIL");
     });
+    return;
+  }
+  if (urlPath.startsWith("/uploads/")) {
+    const filename = path.basename(urlPath);
+    const filePath = path.join(uploadsDirectory, filename);
+    if (filename !== urlPath.slice("/uploads/".length) || !fs.existsSync(filePath)) {
+      response.writeHead(404);
+      response.end("Not found");
+      return;
+    }
+    response.writeHead(200, {
+      "Content-Type":types[path.extname(filename)] || "application/octet-stream",
+      "Cache-Control":"public, max-age=31536000, immutable",
+      "X-Content-Type-Options":"nosniff"
+    });
+    fs.createReadStream(filePath).pipe(response);
     return;
   }
   const relative = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
