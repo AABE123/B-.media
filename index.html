@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#09090b" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="icon.svg" />
+    <title>B Media - Kısa Video</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="authScreen" class="auth-screen">
+      <section class="auth-card">
+        <div class="brand-mark" aria-label="B Media">
+          <span>B</span><i></i>
+        </div>
+        <h1>B Media</h1>
+        <p id="authSubtitle">Seni bekleyen anları keşfet.</p>
+        <div class="auth-tabs">
+          <button class="auth-tab active" data-auth="login">Giriş Yap</button>
+          <button class="auth-tab" data-auth="register">Kayıt Ol</button>
+        </div>
+        <form id="authForm">
+          <label class="field" id="nameField" hidden>
+            <span>Kullanıcı adı</span>
+            <input id="displayName" type="text" maxlength="24" placeholder="Adınız" />
+          </label>
+          <label class="field">
+            <span>E-posta</span>
+            <input id="email" type="email" required placeholder="ornek@mail.com" />
+          </label>
+          <label class="field">
+            <span>Şifre</span>
+            <input id="password" type="password" required minlength="4" placeholder="En az 4 karakter" />
+          </label>
+          <p id="authError" class="auth-error"></p>
+          <button class="primary-btn" type="submit">Devam Et</button>
+        </form>
+      </section>
+    </div>
+
+    <div id="app" class="app" hidden>
+      <aside class="side-nav">
+        <button class="brand-small" data-page="feed" aria-label="Ana sayfa"><span>B</span><i></i></button>
+        <nav>
+          <button class="nav-btn active" data-page="feed" title="Keşfet">
+            <svg viewBox="0 0 24 24"><path d="M3 11.4 12 3l9 8.4v8.1a1.5 1.5 0 0 1-1.5 1.5H15v-6H9v6H4.5A1.5 1.5 0 0 1 3 19.5z"/></svg>
+          </button>
+          <button class="nav-btn" data-page="search" title="Ara">
+            <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>
+          </button>
+          <button class="nav-btn nav-create" data-action="upload" title="Video paylaş">
+            <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+          <button class="nav-btn" data-page="friends" title="Arkadaşlar">
+            <svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M3 21v-2a6 6 0 0 1 12 0v2M16 5.5a4 4 0 0 1 0 7.5M17 15a5 5 0 0 1 4 5"/></svg>
+          </button>
+          <button class="nav-btn" data-page="messages" title="Mesajlar">
+            <svg viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.5 9.8 9.8 0 0 1-4-.9L3 20l1.3-4A8.2 8.2 0 0 1 3 11.5 8.5 8.5 0 0 1 12 3a8.5 8.5 0 0 1 9 8.5z"/><path d="M8 11h.01M12 11h.01M16 11h.01"/></svg>
+          </button>
+          <button class="nav-btn" data-page="live" title="Canlı">
+            <svg viewBox="0 0 24 24"><path d="M5 6.5a9 9 0 0 1 14 0M8 10a5 5 0 0 1 8 0"/><circle cx="12" cy="14" r="3"/></svg>
+          </button>
+        </nav>
+        <button class="profile-avatar" id="profileAvatar" data-page="profile" title="Profil"></button>
+      </aside>
+
+      <main class="main-view">
+        <section id="feedPage" class="page active"></section>
+
+        <section id="searchPage" class="page">
+          <div class="page-header">
+            <h2>Ara</h2>
+          </div>
+          <label class="search-box">
+            <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>
+            <input id="searchInput" type="search" placeholder="Video veya kullanıcı ara" />
+          </label>
+          <div id="searchResults" class="search-results"></div>
+        </section>
+
+        <section id="friendsPage" class="page">
+          <div class="page-header"><h2>Arkadaşlar</h2></div>
+          <div id="friendList" class="user-grid"></div>
+        </section>
+
+        <section id="messagesPage" class="page">
+          <div class="page-header"><h2>Mesajlar</h2></div>
+          <div class="messages-layout">
+            <aside id="conversationList" class="conversation-list"></aside>
+            <section id="chatPanel" class="chat-panel">
+              <div class="chat-empty">Sohbet etmek için kayıtlı bir kullanıcı seç.</div>
+            </section>
+          </div>
+        </section>
+
+        <section id="livePage" class="page">
+          <div class="page-header"><h2>Canlı</h2></div>
+          <div class="live-menu">
+            <button class="live-card" data-live-action="watch">
+              <div class="live-card-icon">▶</div>
+              <div><strong>Canlı Yayınları İzle</strong><span>Şu anda yayın yapanları keşfet</span></div>
+            </button>
+            <button class="live-card" data-live-action="start">
+              <div class="live-card-icon live-red">●</div>
+              <div><strong>Canlı Yayın Aç</strong><span>Hemen yayınını başlat</span></div>
+            </button>
+          </div>
+          <div id="liveStreams" class="live-streams"></div>
+        </section>
+
+        <section id="profilePage" class="page">
+          <div id="profileContent"></div>
+        </section>
+      </main>
+
+      <aside class="right-panel">
+        <div id="wallet" class="wallet">
+          <span>Jeton</span>
+          <strong><i>●</i> <b id="coinCount">0</b></strong>
+        </div>
+        <button class="buy-coins" id="buyCoins">Jeton Satın Al</button>
+        <button class="nav-btn mobile-profile" data-page="profile" title="Profil" id="mobileProfile"></button>
+      </aside>
+    </div>
+
+    <div id="videoModal" class="modal" hidden>
+      <div class="modal-backdrop"></div>
+      <section class="modal-card upload-card">
+        <button class="modal-close" aria-label="Kapat">×</button>
+        <h2>Yeni video paylaş</h2>
+        <div class="video-source-tabs">
+          <button type="button" class="video-source active" data-video-source="file">Dosya yükle</button>
+          <button type="button" class="video-source" data-video-source="camera">Kamera ile çek</button>
+        </div>
+        <div id="fileVideoPane">
+          <label class="upload-drop" id="uploadDrop">
+            <input id="videoFile" type="file" accept="video/*" />
+            <div class="upload-icon">＋</div>
+            <strong>Video seç</strong>
+            <span>MP4, MOV veya WebM</span>
+          </label>
+        </div>
+        <div id="cameraVideoPane" hidden>
+          <video id="cameraPreview" class="camera-preview" autoplay muted playsinline></video>
+          <div class="camera-actions">
+            <button type="button" id="startRecording">● Kaydı Başlat</button>
+            <button type="button" id="stopRecording" disabled>■ Durdur</button>
+          </div>
+        </div>
+        <label class="audio-upload">
+          <span>Ses veya müzik ekle</span>
+          <input id="audioFile" type="file" accept="audio/*" />
+        </label>
+        <div id="audioPreview" class="audio-preview" hidden>
+          <audio id="selectedAudio" controls></audio>
+        </div>
+        <input id="videoCaption" class="caption-input" maxlength="180" placeholder="Açıklama yaz..." />
+        <button id="publishVideo" class="primary-btn" disabled>Paylaş</button>
+      </section>
+    </div>
+
+    <div id="coinsModal" class="modal" hidden>
+      <div class="modal-backdrop"></div>
+      <section class="modal-card">
+        <button class="modal-close" aria-label="Kapat">×</button>
+        <h2>Jeton Paketi</h2>
+        <p class="muted">Her jeton 50 kuruş değerindedir.</p>
+        <div class="coin-packs">
+          <button data-coins="100"><strong>100</strong><span>₺50</span></button>
+          <button data-coins="500"><strong>500</strong><span>₺250</span></button>
+          <button data-coins="1000"><strong>1.000</strong><span>₺500</span></button>
+          <button data-coins="2500"><strong>2.500</strong><span>₺1.250</span></button>
+          <button data-coins="5000"><strong>5.000</strong><span>₺2.500</span></button>
+          <button data-coins="10000"><strong>10.000</strong><span>₺5.000</span></button>
+        </div>
+        <div id="paymentFrame" class="payment-frame" hidden></div>
+      </section>
+    </div>
+
+    <div id="commentsModal" class="modal" hidden>
+      <div class="modal-backdrop"></div>
+      <section class="comments-card">
+        <button class="modal-close" aria-label="Kapat">×</button>
+        <h3>Yorumlar</h3>
+        <div id="commentsList" class="comments-list"></div>
+        <form id="commentForm" class="comment-form">
+          <input id="commentInput" maxlength="160" placeholder="Yorum yaz..." />
+          <button type="submit">Gönder</button>
+        </form>
+      </section>
+    </div>
+
+    <div id="toast" class="toast"></div>
+    <script src="app.js"></script>
+  </body>
+</html>
