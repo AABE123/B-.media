@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node server.js",
     "build": "node scripts/build.js",
-    "test": "npm run build && node tests/app.test.js"
+    "test": "npm run build && node tests/app.test.js && node tests/paytr.test.js"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.2",

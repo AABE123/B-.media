@@ -142,6 +142,7 @@ function setupAuth() {
 async function enterApp() {
   const data = await api("/api/me");
   state.currentUser = data.user;
+  state.coins = Number(data.coins) || 0;
   state.users = data.users;
   state.following = data.follows;
   state.friends = data.friends;
@@ -582,16 +583,12 @@ async function startPaytrPurchase(coins) {
     const response = await fetch("/api/paytr/create", {
       method:"POST",
       headers:{ "Content-Type":"application/json" },
-      body:JSON.stringify({
-        coins,
-        email:state.currentUser?.email || "",
-        name:state.currentUser?.name || "B Media Kullanıcısı"
-      })
+      body:JSON.stringify({ coins })
     });
     const data = await response.json();
     if (!response.ok) {
       frame.innerHTML = `<p class="muted">${escapeHtml(data.message || "Ödeme hizmeti şu anda yapılandırılmamış.")}</p>`;
-      toast("PayTR bilgileri sunucu ortamında eksik.");
+      toast(data.message || "Ödeme başlatılamadı.");
       return;
     }
     frame.innerHTML = `<iframe title="PayTR güvenli ödeme" src="https://www.paytr.com/odeme/guvenli/${encodeURIComponent(data.token)}" allow="payment"></iframe>`;
@@ -608,7 +605,7 @@ async function pollPaytrPayment(merchantOid, coins) {
       const response = await fetch(`/api/paytr/status/${encodeURIComponent(merchantOid)}`);
       const data = await response.json();
       if (data.paid) {
-        state.coins += coins;
+        state.coins = Number(data.coins) || 0;
         saveStore();
         updateCoins();
         $("#coinsModal").hidden = true;

@@ -72,7 +72,8 @@ async function request(url, { method = "GET", body, cookie, contentType } = {}) 
         status:response.statusCode,
         body:responseBody,
         data: (() => { try { return JSON.parse(responseBody); } catch (_) { return {}; } })(),
-        cookie:response.headers["set-cookie"]?.[0]?.split(";")[0]
+        cookie:response.headers["set-cookie"]?.[0]?.split(";")[0],
+        setCookie:response.headers["set-cookie"]?.[0]
       }));
     });
     req.on("error", reject);
@@ -151,6 +152,9 @@ async function run() {
     assert.equal(producerFeed.data.videos[0].views, 42);
     const media = await request(`${base}${upload.data.video.url}`);
     assert.equal(media.status, 200);
+    const logout = await request(`${base}/api/auth/logout`, { method:"POST", cookie:creatorCookie, contentType:"application/json", body:"{}" });
+    assert.equal(logout.status, 200);
+    assert.match(logout.setCookie, /Max-Age=0/);
 
     vercelServer = spawn(process.execPath, ["server.js"], {
       cwd:root,

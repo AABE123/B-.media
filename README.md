@@ -27,6 +27,10 @@ Function'a yönlendirir.
    `PAYTR_MERCHANT_SALT` ve `PAYTR_TEST_MODE` değişkenlerini de ekleyin.
 4. Değişkenleri Production ve Preview ortamları için seçip yeni bir deployment
    başlatın. Build komutu `npm run build`, çıktı klasörü `public` olmalıdır.
+5. Dağıtım sonrası `/api/health` adresinde `databaseConfigured` ve
+   `sessionConfigured` değerlerinin `true` olduğunu doğrulayın. PayTR mağaza
+   panelindeki Bildirim URL'sini `https://<alan-adınız>/api/paytr/callback`
+   olarak ayarlayın. Ödeme testleri için önce `PAYTR_TEST_MODE=1` kullanın.
 
 İlk API isteğinde Neon'da `bmedia_app_state` tablosu otomatik oluşturulur.
 Kullanıcılar, videolar ve ödeme durumu bu tabloda kalıcı tutulur; video dosyaları

@@ -399,6 +399,7 @@ async function routeRequest(request, response) {
     if (request.method === "GET" && urlPath === "/api/me") {
       json(response, 200, {
         user:publicUser(user, true),
+        coins:Number(user.coins) || 0,
         users:database.users.map(publicUser),
         follows:database.follows.filter(item => item.followerId === user.id).map(item => item.followedId),
         friends:database.follows.filter(item => item.followerId === user.id)
@@ -412,8 +413,6 @@ async function routeRequest(request, response) {
     }
 
     if (request.method === "POST" && urlPath === "/api/auth/logout") {
-      const token = parseCookies(request).bmedia_session;
-      if (token) sessions.delete(token);
       response.setHeader("Set-Cookie", "bmedia_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
       json(response, 200, { ok:true });
       return;
@@ -603,17 +602,27 @@ async function routeRequest(request, response) {
       }
       const body = await readJson(request);
       const coins = Number(body.coins);
-      if (!Number.isInteger(coins) || coins < 100) {
+      if (![100, 500, 1000, 2500, 5000, 10000].includes(coins)) {
         json(response, 400, { message:"Geçersiz jeton paketi." });
         return;
       }
+      const user = authenticatedUser(request);
+      if (!user) {
+        json(response, 401, { message:"Ödeme başlatmak için giriş yapın." });
+        return;
+      }
       const merchantOid = `BIBAK-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
-      const email = String(body.email || "customer@bibak.local").slice(0,254);
-      const name = String(body.name || "B Media Kullanıcısı").slice(0,100);
+      const email = user.email;
+      const name = user.name.slice(0,60);
       const paymentAmount = String(coins * 50);
       const testMode = process.env.PAYTR_TEST_MODE === "0" ? "0" : "1";
-      const basket = Buffer.from(JSON.stringify([[`${coins} Jeton`, `${(coins * 50 / 100).toFixed(2)} TL`, 1]])).toString("base64");
-      const hashString = `${merchantId}${merchantOid}${email}${paymentAmount}${basket}${"0"}${"1"}${"TL"}${testMode}`;
+      const basket = Buffer.from(JSON.stringify([[`${coins} Jeton`, (coins * 50 / 100).toFixed(2), 1]])).toString("base64");
+      const forwardedFor = request.headers["x-forwarded-for"];
+      const userIp = String(forwardedFor || request.socket.remoteAddress || "127.0.0.1").split(",")[0].trim();
+      const noInstallment = "1";
+      const maxInstallment = "0";
+      const currency = "TL";
+      const hashString = `${merchantId}${userIp}${merchantOid}${email}${paymentAmount}${basket}${noInstallment}${maxInstallment}${currency}${testMode}`;
       const paytrToken = crypto.createHmac("sha256", merchantKey).update(
         Buffer.from(hashString + merchantSalt, "utf8")
       ).digest("base64");
@@ -622,29 +631,33 @@ async function routeRequest(request, response) {
       const origin = `${protocol}://${request.headers.host}`;
       const result = await postForm("https://www.paytr.com/odeme/api/get-token", {
         merchant_id:merchantId,
-        user_ip:request.socket.remoteAddress || "127.0.0.1",
+        user_ip:userIp,
         merchant_oid:merchantOid,
         email,
         payment_type:"product",
         payment_amount:paymentAmount,
         paytr_token:paytrToken,
         basket,
-        no_installment:"1",
-        max_installment:"1",
-        currency:"TL",
+        no_installment:noInstallment,
+        max_installment:maxInstallment,
+        currency,
         test_mode:testMode,
         user_name:name,
         user_address:"B Media kullanıcı adresi",
         user_phone:"05555555555",
         merchant_ok_url:`${origin}/`,
         merchant_fail_url:`${origin}/`,
-        merchant_callback_url:`${origin}/api/paytr/callback`,
         debug_on:"0",
         lang:"tr"
       });
-      const parsed = Object.fromEntries(new URLSearchParams(result.body));
+      let parsed;
+      try {
+        parsed = JSON.parse(result.body);
+      } catch (_) {
+        throw new Error("PayTR geçersiz bir yanıt döndürdü.");
+      }
       if (parsed.status === "success" && parsed.token) {
-        database.payments.push({ merchantOid, coins, paid:false });
+        database.payments.push({ merchantOid, userId:user.id, coins, amount:paymentAmount, status:"pending", paid:false });
         persistDatabase();
         json(response, 200, { token:parsed.token, merchantOid });
       } else {
@@ -657,28 +670,58 @@ async function routeRequest(request, response) {
   }
 
   if (request.method === "GET" && urlPath.startsWith("/api/paytr/status/")) {
+    const user = authenticatedUser(request);
+    if (!user) {
+      json(response, 401, { message:"Ödeme durumunu görmek için giriş yapın." });
+      return;
+    }
     const oid = urlPath.split("/").pop();
     const payment = database.payments.find(item => item.merchantOid === oid);
-    json(response, 200, { paid:!!payment?.paid, coins:payment?.coins || 0 });
+    if (!payment || payment.userId !== user.id) {
+      json(response, 404, { message:"Ödeme bulunamadı." });
+      return;
+    }
+    json(response, 200, { paid:!!payment.paid, coins:Number(user.coins) || 0 });
     return;
   }
 
   if (request.method === "POST" && urlPath === "/api/paytr/callback") {
     const fields = Object.fromEntries(new URLSearchParams(await readText(request)));
     const merchantSalt = process.env.PAYTR_MERCHANT_SALT;
-    if (merchantSalt) {
-      const hash = crypto.createHmac("sha256", process.env.PAYTR_MERCHANT_KEY)
-        .update(`${fields.merchant_oid}${fields.merchant_sale_status || fields.status || ""}${fields.total_amount || ""}${merchantSalt}`)
+    const merchantKey = process.env.PAYTR_MERCHANT_KEY;
+    if (merchantSalt && merchantKey && fields.merchant_oid && fields.status && fields.total_amount && fields.hash) {
+      const hash = crypto.createHmac("sha256", merchantKey)
+        .update(`${fields.merchant_oid}${merchantSalt}${fields.status}${fields.total_amount}`)
         .digest("base64");
-      if (hash === fields.hash && (fields.merchant_sale_status === "success" || fields.status === "success")) {
+      const expectedHash = Buffer.from(hash);
+      const receivedHash = Buffer.from(fields.hash);
+      if (expectedHash.length === receivedHash.length && crypto.timingSafeEqual(expectedHash, receivedHash)) {
         const payment = database.payments.find(item => item.merchantOid === fields.merchant_oid);
         if (payment) {
-          payment.paid = true;
-          persistDatabase();
+          if (fields.status === "success" && String(fields.total_amount) !== String(payment.amount)) {
+            response.writeHead(400, { "Content-Type":"text/plain" });
+            response.end("FAIL");
+            return;
+          }
+          if (fields.status === "success" && !payment.paid) {
+            const user = database.users.find(item => item.id === payment.userId);
+            if (!user) {
+              response.writeHead(400, { "Content-Type":"text/plain" });
+              response.end("FAIL");
+              return;
+            }
+            user.coins = (Number(user.coins) || 0) + payment.coins;
+            payment.paid = true;
+            payment.status = "success";
+            persistDatabase();
+          } else if (fields.status !== "success" && payment.status === "pending") {
+            payment.status = "failed";
+            persistDatabase();
+          }
+          response.writeHead(200, { "Content-Type":"text/plain" });
+          response.end("OK");
+          return;
         }
-        response.writeHead(200, { "Content-Type":"text/plain" });
-        response.end("OK");
-        return;
       }
     }
     response.writeHead(400, { "Content-Type":"text/plain" });
@@ -734,7 +777,8 @@ async function handleRequest(request, response) {
         ok:true,
         databaseConfigured:Boolean(process.env.DATABASE_URL),
         sessionConfigured:Boolean(process.env.BMEDIA_SESSION_SECRET && Buffer.byteLength(process.env.BMEDIA_SESSION_SECRET) >= 32),
-        blobConfigured:Boolean(process.env.BLOB_READ_WRITE_TOKEN)
+        blobConfigured:Boolean(process.env.BLOB_READ_WRITE_TOKEN),
+        paytrConfigured:Boolean(process.env.PAYTR_MERCHANT_ID && process.env.PAYTR_MERCHANT_KEY && process.env.PAYTR_MERCHANT_SALT)
       });
       return;
     }
